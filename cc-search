@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""cc-search — full-text search across your Claude Code session history.
+
+Claude Code's built-in Session Manager only searches session *titles*. Your
+actual conversation content lives in JSONL files under ~/.claude/projects/.
+cc-search reads those files and searches the real message text, then prints
+clickable links that jump straight back to the session in your editor.
+
+Usage:
+    cc-search <query...>              search all projects
+    cc-search -p <query...>          only the project of the current directory
+    cc-search --and foo bar          require every term (AND) instead of phrase
+    cc-search -n 60 <query...>       show up to N sessions (default 40)
+    cc-search --json <query...>      machine-readable output
+
+Clickable results use your editor's URI handler for the Claude Code extension:
+    <scheme>://anthropic.claude-code/open?session=<sessionId>
+
+The scheme is auto-detected (VS Code / Insiders / Cursor / Windsurf / VSCodium)
+or forced with CC_SEARCH_EDITOR=vscode|insiders|cursor|windsurf|vscodium.
+
+NOTE: that open?session= URI is an *undocumented* entry point discovered in the
+extension bundle. Anthropic may change it; if jumping stops working after an
+extension update, that's the likely cause (the search itself still works).
+"""
+import sys, os, json, re, glob, time, argparse
+
+CLAUDE_PROJECTS = os.path.expanduser(
+    os.environ.get("CLAUDE_PROJECTS_DIR", "~/.claude/projects")
+)
+
+# --- editor scheme detection ------------------------------------------------
+_SCHEMES = {
+    "vscode": "vscode", "code": "vscode",
+    "insiders": "vscode-insiders", "vscode-insiders": "vscode-insiders",
+    "cursor": "cursor", "windsurf": "windsurf",
+    "vscodium": "vscodium", "codium": "vscodium",
+}
+
+def detect_scheme():
+    env = os.environ
+    forced = env.get("CC_SEARCH_EDITOR", "").lower()
+    if forced in _SCHEMES:
+        return _SCHEMES[forced]
+    bid = env.get("__CFBundleIdentifier", "")          # macOS launcher bundle id
+    if "VSCodeInsiders" in bid:
+        return "vscode-insiders"
+    if "VSCodium" in bid:
+        return "vscodium"
+    if bid.startswith("com.todesktop"):                 # Cursor
+        return "cursor"
+    if "Windsurf" in bid or "windsurf" in bid:
+        return "windsurf"
+    return "vscode"
+
+SCHEME = detect_scheme()
+# full override, e.g. CC_SEARCH_OPEN_URL='cursor://anthropic.claude-code/open?session={sid}'
+OPEN_URL_TMPL = os.environ.get(
+    "CC_SEARCH_OPEN_URL", SCHEME + "://anthropic.claude-code/open?session={sid}"
+)
+FILE_URL_TMPL = SCHEME + "://file{path}"
+
+# --- color / hyperlink helpers ----------------------------------------------
+COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+def c(code, s): return f"\033[{code}m{s}\033[0m" if COLOR else s
+def dim(s):   return c("2", s)
+def bold(s):  return c("1", s)
+def title(s): return c("1;36", s)
+def hit(s):   return c("1;33", s)
+
+def osc8(url, text):
+    """OSC 8 terminal hyperlink: make `text` itself clickable."""
+    return f"\033]8;;{url}\033\\{text}\033]8;;\033\\" if COLOR else text
+
+# --- session parsing --------------------------------------------------------
+NOISE_PREFIXES = (
+    "<system-reminder", "Caveat:", "<command-name>", "<command-message",
+    "<local-command", "This is how Claude Code surfaces", "[SYSTEM NOTIFICATION",
+)
+
+def iter_text_blocks(rec):
+    """Yield (role, text) for user/assistant text blocks; skip tools/thinking."""
+    if rec.get("type") not in ("user", "assistant"):
+        return
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return
+    role = msg.get("role", rec.get("type"))
+    content = msg.get("content")
+    if isinstance(content, str):
+        yield role, content
+    elif isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "text":
+                yield role, b.get("text", "")
+
+def path_to_store(p):
+    """Best-effort reverse of Claude's project dir encoding (POSIX paths).
+    Claude replaces '/' and spaces with '-'. This is a heuristic; exotic
+    characters in paths may not round-trip exactly."""
+    return "-" + p.lstrip("/").replace("/", "-").replace(" ", "-")
+
+def decode_store(dirname):
+    return dirname.lstrip("-").replace("-", "/", 3) if dirname.startswith("-") else dirname
+
+def make_snippet(text, term_lower, width=90):
+    low = text.lower()
+    i = low.find(term_lower)
+    if i < 0:
+        return None
+    s = max(0, i - width // 2)
+    e = min(len(text), i + len(term_lower) + width // 2)
+    frag = re.sub(r"\s+", " ", text[s:e]).strip()
+    frag = re.sub("(" + re.escape(text[i:i + len(term_lower)]) + ")",
+                  lambda m: hit(m.group(1)), frag, count=1, flags=re.IGNORECASE)
+    return ("…" if s > 0 else "") + frag + ("…" if e < len(text) else "")
+
+# --- main -------------------------------------------------------------------
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="cc-search", description="Full-text search across Claude Code sessions.")
+    p.add_argument("query", nargs="+", help="search term(s)")
+    p.add_argument("-p", "--project", action="store_true",
+                   help="only search the project of the current directory")
+    p.add_argument("-n", "--max", type=int, default=40, metavar="N",
+                   help="max sessions to show (default 40)")
+    p.add_argument("--and", dest="all_terms", action="store_true",
+                   help="require every whitespace-separated term (AND)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--no-color", action="store_true", help="disable color/hyperlinks")
+    return p
+
+def main():
+    args = build_parser().parse_args()
+    global COLOR
+    if args.no_color or args.json:
+        COLOR = False
+
+    raw_query = " ".join(args.query).strip()
+    terms = args.query if args.all_terms else [raw_query]
+    terms_lower = [t.lower() for t in terms if t]
+    if not terms_lower:
+        print("usage: cc-search <query...>")
+        return 2
+
+    if args.project:
+        store = path_to_store(os.getcwd())
+        dirs = [os.path.join(CLAUDE_PROJECTS, store)]
+    else:
+        dirs = [d for d in glob.glob(os.path.join(CLAUDE_PROJECTS, "*")) if os.path.isdir(d)]
+
+    files = []
+    for d in dirs:
+        files.extend(glob.glob(os.path.join(d, "*.jsonl")))
+
+    results = []
+    for path in files:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fp:
+                raw = fp.read()
+        except OSError:
+            continue
+        low = raw.lower()
+        if not all(t in low for t in terms_lower):
+            continue
+        ses_title, cwd, cwd_fallback, hits = "", "", "", []
+        for lineno, line in enumerate(raw.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            rc = rec.get("cwd")
+            if rc:
+                cwd_fallback = cwd_fallback or rc
+                if not cwd and not rec.get("isSidechain"):
+                    cwd = rc
+            if rec.get("type") == "ai-title":
+                ses_title = rec.get("aiTitle", "") or ses_title
+                continue
+            for role, text in iter_text_blocks(rec):
+                if not text:
+                    continue
+                if any(text.lstrip().startswith(n) for n in NOISE_PREFIXES):
+                    continue
+                tl = next((t for t in terms_lower if t in text.lower()), None)
+                if not tl:
+                    continue
+                sn = make_snippet(text, tl)
+                if sn:
+                    hits.append((lineno, role, sn))
+        if hits:
+            storedir = os.path.basename(os.path.dirname(path))
+            results.append({
+                "mtime": os.path.getmtime(path),
+                "path": path,
+                "session_id": os.path.basename(path)[:-6],
+                "title": ses_title,
+                "cwd": cwd or cwd_fallback or decode_store(storedir),
+                "storedir": storedir,
+                "hits": hits,
+            })
+
+    results.sort(key=lambda r: r["mtime"], reverse=True)
+    total = len(results)
+    cur_ws = os.path.realpath(os.environ.get("CC_SEARCH_WS") or os.getcwd())
+    cur_store = path_to_store(cur_ws)
+
+    if args.json:
+        out = []
+        for r in results[:args.max]:
+            out.append({
+                "session_id": r["session_id"],
+                "title": r["title"],
+                "project": r["cwd"],
+                "same_project": r["storedir"] == cur_store,
+                "mtime": r["mtime"],
+                "path": r["path"],
+                "open_url": OPEN_URL_TMPL.format(sid=r["session_id"]),
+                "line": r["hits"][0][0],
+                "matches": [{"line": h[0], "role": h[1], "snippet": h[2]} for h in r["hits"][:5]],
+            })
+        print(json.dumps({"query": raw_query, "total": total, "results": out},
+                         ensure_ascii=False, indent=2))
+        return 0
+
+    if total == 0:
+        print(f"No session content matched “{raw_query}”.")
+        return 1
+
+    for r in results[:args.max]:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["mtime"]))
+        uri = OPEN_URL_TMPL.format(sid=r["session_id"])
+        same = r["storedir"] == cur_store
+        disp = cur_ws if same else r["cwd"]
+        head = osc8(uri, title(r["title"] or "(untitled)"))
+        tag = "" if same else dim("  ⚠ other project")
+        print(f"\n{head}  {dim('· ' + when + ' · ' + disp)}{tag}")
+        for lineno, role, sn in r["hits"][:3]:
+            print(f"  {dim('[' + role + ']')} {sn}")
+        if len(r["hits"]) > 3:
+            print(dim(f"  … +{len(r['hits'])-3} more match(es)"))
+        if same:
+            print(dim("  → open session  ") + uri)
+        else:
+            print(dim("  → open session  ") + uri + dim("  (open that project first)"))
+            if r["cwd"].startswith("/"):
+                print(dim("  → open project  ") + FILE_URL_TMPL.format(path=r["cwd"]))
+        print(dim(f"  → raw jsonl     {r['path']}:{r['hits'][0][0]}"))
+
+    note = ("  (click a title to jump; ⚠ = open that project's window first)")
+    print(f"\n{bold(str(total))} session(s) matched" +
+          (f" (showing {args.max}, use -n to change)" if total > args.max else "") +
+          f" for “{raw_query}”." + dim(note))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

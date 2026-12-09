@@ -1,0 +1,34 @@
+{
+  // Copy into ~/Library/Application Support/Code/User/tasks.json (macOS),
+  // ~/.config/Code/User/tasks.json (Linux), or a workspace .vscode/tasks.json.
+  // Requires cc-search to be on your PATH.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Search Claude sessions",
+      "type": "shell",
+      "command": "cc-search",
+      "args": ["${input:ccKeyword}"],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": { "CC_SEARCH_WS": "${workspaceFolder}" }
+      },
+      "presentation": {
+        "echo": false,
+        "reveal": "always",
+        "focus": true,
+        "panel": "dedicated",
+        "clear": true,
+        "showReuseMessage": false
+      },
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "ccKeyword",
+      "type": "promptString",
+      "description": "Search Claude session content"
+    }
+  ]
+}
