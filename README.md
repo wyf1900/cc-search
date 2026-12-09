@@ -100,6 +100,23 @@ Then **Run Task → Search Claude sessions**, or bind a key to
 The `CC_SEARCH_WS` env var tells `cc-search` which project is "current" so it can
 flag cross-project results correctly.
 
+## Claude skill (optional)
+
+The repo ships an optional [Claude Code skill](skill/session-recall/SKILL.md),
+`session-recall`, that lets **Claude** search your history for you — so you can
+ask "didn't we solve this already?" in chat and Claude pulls up the earlier
+session instead of you running the CLI by hand.
+
+Install it:
+
+```sh
+cp -r skill/session-recall ~/.claude/skills/
+```
+
+It calls `cc-search --json` under the hood, so `cc-search` must be on your PATH.
+The CLI (for humans, in the terminal) and the skill (for Claude, in chat) are
+complementary — install either or both.
+
 ## Environment variables
 
 | Variable | Purpose |
