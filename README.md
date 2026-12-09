@@ -29,7 +29,7 @@ Click the **title** (it's a terminal hyperlink) or the `open session` URL and th
 `cc-search` is a single Python 3 file, standard library only — no dependencies.
 
 ```sh
-git clone https://github.com/<you>/cc-search.git
+git clone https://github.com/wyf1900/cc-search.git
 cd cc-search
 ./install.sh          # symlinks cc-search into ~/.local/bin
 # or just copy it somewhere on your PATH:
